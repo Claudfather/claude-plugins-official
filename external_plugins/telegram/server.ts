@@ -1144,8 +1144,11 @@ let startedAt = 0
 // Since when this poller has been without the token, a short wake-up in between included. Empty while it is healthy.
 let asleepSince = ''
 
-// How often a poller that gave up the slot asks whether the token is free again.
+// How often a poller that gave up the slot asks whether the token is free again, and how long that question waits. It
+// has to wait: Telegram answers a getUpdates that does not, whoever else polls. A waiting one ends the other poller's
+// request, and that poller's next one ends the question with a 409: so longer than the first retry of the other side.
 const PROBE_MS = 60_000
+const PROBE_WAIT_S = 10
 
 // Eight conflicts in a row: somebody else polls with this token. Leave the slot to whoever comes, keep this process
 // for the outbound tools, and ask once a minute. The slot file goes, so nothing takes a sleeping poller for a working
@@ -1175,7 +1178,7 @@ async function sleepUntilFree(): Promise<void> {
     probes++
     try {
       // Without an offset nothing is confirmed: what this returns comes again once polling resumes.
-      await bot.api.getUpdates({ limit: 1, timeout: 0 }, AbortSignal.timeout(PROBE_MS) as never)
+      await bot.api.getUpdates({ limit: 1, timeout: PROBE_WAIT_S }, AbortSignal.timeout(PROBE_MS) as never)
     } catch {
       continue
     }

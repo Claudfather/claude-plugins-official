@@ -22,6 +22,7 @@ import { join } from 'path'
 
 const PLUGIN_DIR = join(import.meta.dir, '..')
 const STATE_DIR = mkdtempSync(join(tmpdir(), 'tg-poller-slot-'))
+const OTHER_STATE_DIR = mkdtempSync(join(tmpdir(), 'tg-poller-elsewhere-')) // a poller on another computer
 const PID_FILE = join(STATE_DIR, 'bot.pid')
 const DORMANT_FILE = join(STATE_DIR, 'bot.dormant')
 const AUDIT_FILE = join(STATE_DIR, 'poller-audit.log')
@@ -72,23 +73,50 @@ async function healthyAnswer(req: Request): Promise<Response> {
 }
 const healthyStub = Bun.serve({ port: 0, fetch: healthyAnswer })
 
+function conflict(): Response {
+  return botApiJson(
+    { ok: false, error_code: 409, description: 'Conflict: terminated by other getUpdates request' },
+    409,
+  )
+}
+
 // Conflict: every call answers 409, so bot.init() itself throws and attempts
 // accumulate without onStart ever resetting the counter — the exhaustion
 // branch trips deterministically in ~30s (upstream backoff: 1+2+..+7s).
-// Setting conflictOver ends the conflict: it then answers as healthyStub does.
+// Setting conflictOver ends the conflict: it then serves whoever polls, as
+// Telegram serves one token.
 let conflictOver = false
 let conflictProbes = 0 // every getUpdates this stub gets
+let endWaiting = () => {} // what another getUpdates does to the one that waits
 const conflictStub = Bun.serve({
   port: 0,
+  idleTimeout: 60, // a getUpdates of bot.start() waits 30 s
   fetch(req) {
-    if (new URL(req.url).pathname.endsWith('/getUpdates')) conflictProbes++
-    if (conflictOver) return healthyAnswer(req)
-    return botApiJson(
-      { ok: false, error_code: 409, description: 'Conflict: terminated by other getUpdates request' },
-      409,
-    )
+    if (new URL(req.url).pathname.endsWith('/getUpdates')) {
+      conflictProbes++
+      return oneTokenAnswer(req)
+    }
+    return conflictOver ? healthyAnswer(req) : conflict()
   },
 })
+
+// As at Telegram: a getUpdates that waits ends the one already waiting with a
+// 409. One that does not wait (timeout 0) is answered at once, whoever else
+// polls, and ends nobody's.
+async function oneTokenAnswer(req: Request): Promise<Response> {
+  const { timeout = 0 } = (await req.json()) as { timeout?: number }
+  const nothing = () => botApiJson({ ok: true, result: [] })
+  if (timeout === 0) return nothing()
+  if (!conflictOver) return conflict()
+  endWaiting()
+  return new Promise(resolve => {
+    const timer = setTimeout(() => resolve(nothing()), timeout * 1000)
+    endWaiting = () => {
+      clearTimeout(timer)
+      resolve(conflict())
+    }
+  })
+}
 
 // Mid-life conflict: getMe SUCCEEDS, getUpdates 409s. This is the production
 // shape and the one conflictStub above cannot express — because getMe succeeds,
@@ -144,7 +172,7 @@ const flakyStub = Bun.serve({
 
 // --- helpers -----------------------------------------------------------------
 
-function spawnPoller(apiRoot: string): Poller {
+function spawnPoller(apiRoot: string, stateDir = STATE_DIR): Poller {
   let buf = ''
   const proc = Bun.spawn({
     cmd: ['bun', 'server.ts'],
@@ -156,7 +184,7 @@ function spawnPoller(apiRoot: string): Poller {
     env: {
       PATH: process.env.PATH ?? '',
       HOME: process.env.HOME ?? '',
-      TELEGRAM_STATE_DIR: STATE_DIR,
+      TELEGRAM_STATE_DIR: stateDir,
       TELEGRAM_BOT_TOKEN: FAKE_TOKEN,
       TELEGRAM_API_ROOT: apiRoot,
     },
@@ -226,6 +254,7 @@ afterAll(() => {
   midlifeConflictStub.stop(true)
   flakyStub.stop(true)
   rmSync(STATE_DIR, { recursive: true, force: true })
+  rmSync(OTHER_STATE_DIR, { recursive: true, force: true })
   rmSync(DECOY_DIR, { recursive: true, force: true })
 })
 
@@ -234,6 +263,7 @@ afterAll(() => {
 let A: Poller // the victim-to-be: a live, working poller
 let C: Poller // claims after A crashes
 let D: Poller // claims after reaping a stale holder
+let E: Poller // meets a conflict that lasts, and falls asleep
 
 test('boot claims the slot and audits the claim', async () => {
   A = spawnPoller(healthyRoot)
@@ -305,7 +335,7 @@ test('persistent 409 exhaustion RELEASES the slot, sleeps, and polls again when 
   await D.proc.exited
   await waitFor(() => pidFile() === null, 'D to release the slot')
 
-  const E = spawnPoller(conflictRoot)
+  E = spawnPoller(conflictRoot)
   await waitFor(() => pidFile() === String(E.pid), 'E to claim the slot')
   await waitFor(
     () => E.stderr().includes('409 Conflict persists after 8 attempts'),
@@ -331,7 +361,8 @@ test('persistent 409 exhaustion RELEASES the slot, sleeps, and polls again when 
   writeFileSync(AUDIT_FILE, old.repeat(300) + readFileSync(AUDIT_FILE, 'utf8'))
 
   conflictOver = true
-  await waitFor(() => pidFile() === String(E.pid), 'E to take the slot again', 65000)
+  // Nobody else polls: E's question waits its whole time and is answered.
+  await waitFor(() => pidFile() === String(E.pid), 'E to take the slot again', 80000)
   // The awake line is written last, after bot.dormant is removed.
   await waitFor(
     () => readFileSync(AUDIT_FILE, 'utf8').includes(`decision=awake since=${since} probes=1\n`),
@@ -344,17 +375,42 @@ test('persistent 409 exhaustion RELEASES the slot, sleeps, and polls again when 
 
   // The conflict comes back within 30 s: asleep at once, not after another eight, and still since the first time.
   conflictOver = false
+  endWaiting()
   await waitFor(() => asleep.exec(dormantFile() ?? '')?.[1] === since, 'E to fall asleep again', 5000)
   expect(pidFile()).toBe(null)
+}, 140000)
+
+test('a live second poller elsewhere keeps a sleeping one asleep', async () => {
+  const wakes = () => readFileSync(AUDIT_FILE, 'utf8').match(new RegExp(`pid=${E.pid} .* decision=awake`, 'g'))?.length
+  const starts = (p: Poller) => p.stderr().split('polling as @').length - 1
+  const asleep = dormantFile()
+  const before = wakes()
+
+  conflictOver = true
+  const M = spawnPoller(conflictRoot, OTHER_STATE_DIR)
+  await waitFor(() => starts(M) === 1, 'M to poll')
+  // E's question ends M's request. M polls again after its first retry, and that ends E's question.
+  await waitFor(() => M.stderr().includes('409 Conflict'), "E's question to reach M", 65000)
+  await waitFor(() => starts(M) === 2, 'M to poll again')
+  await Bun.sleep(2000)
+
+  expect(wakes()).toBe(before)
+  expect(dormantFile()).toBe(asleep)
+  expect(pidFile()).toBe(null)
+  expect(M.stderr().match(/409 Conflict/g)).toHaveLength(1)
+  expect(M.stderr()).toInclude('retrying in 1s')
 
   E.end()
   await E.proc.exited
   await waitFor(() => pidFile() === null, 'E to release the slot on exit', 5000)
   expect(dormantFile()).toBe(null)
-}, 120000)
+  M.end()
+  await M.proc.exited
+}, 100000)
 
 test('a sleeping poller asks nobody while a live poller holds the slot, ' +
   'and leaves nothing behind when its session ends', async () => {
+  conflictOver = false
   const J = spawnPoller(conflictRoot)
   await waitFor(() => dormantFile()?.startsWith(`${J.pid} `) === true, 'J to fall asleep', 50000)
   const probesAsleep = conflictProbes

@@ -131,10 +131,11 @@ directions now. Both fail against the pre-fix server.
 The first version of the release exited. Claude Code does not start an MCP server again by itself within a session, so
 a conflict that lasted a minute left the session deaf, and without its reply tool, until somebody restarted it.
 
-Now the poller sleeps instead. It unlinks `bot.pid`, writes `bot.dormant` (`<pid> <since>`), and every 60 s sends one
-`getUpdates` that confirms nothing. While that is refused, or fails for any other reason, it sleeps on. An answer ends
-the sleep: the poller claims the slot by the same rule as at a boot and polls again. Three things follow from the older
-rules:
+Now the poller sleeps instead. It unlinks `bot.pid`, writes `bot.dormant` (`<pid> <since>`), and once a minute sends one
+`getUpdates` that confirms nothing and waits up to 10 s. While that ends in a conflict, or fails for any other reason,
+it sleeps on. An answer ends the sleep: the poller claims the slot by the same rule as at a boot and polls again. The
+question has to wait, because Telegram answers one that does not, whoever else is polling. Three things follow from the
+older rules:
 
 - **A live holder is left alone.** While another fresh `server.ts` of this state dir holds `bot.pid`, no question is
   sent at all.
@@ -143,10 +144,18 @@ rules:
 - **Health alone clears the attempt counter.** A poller that woke up and meets the next conflict within 30 s goes back
   to sleep at once, not after another eight, and `since` stays the time it first fell asleep.
 
-What it costs: with a second poller that stays, for example on another computer, the token is asked once a minute for as
-long as both live. Telegram names the conflict "terminated by other getUpdates request", so a question can end the other
-poller's request and be answered. The sleeper then wakes for a few seconds until the next conflict, and a message sent
-in that time can reach either of the two. Before, that was so for the first half minute only.
+What it costs: with a second poller that stays, for example on another computer, this happens once a minute for as long
+as both live. The question ends the other poller's request with a conflict. That poller asks again, in this plugin after
+one second, and so ends the question with a conflict: it polls on, and the sleeper sleeps on. Only a message that
+arrives in between, or a poller that takes longer than 10 s to ask again, lets the question be answered. The sleeper
+then wakes until the next conflict, and a message sent in that time can reach either of the two, or both.
+
+Two more things to know:
+
+- **Two sleepers on one state dir share `bot.dormant`.** It names only the one that fell asleep last.
+- **A permission question asked during the sleep is still sent.** Its answer is read only after the poller wakes. With
+  a second poller running, a press on a button can reach that one instead: the question then looks answered in the chat,
+  while this session still waits.
 
 ## Recycled PIDs: only a server.ts can hold the slot
 
