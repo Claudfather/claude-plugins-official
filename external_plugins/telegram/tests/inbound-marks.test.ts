@@ -33,6 +33,7 @@ type Params = { content: string; meta: Record<string, string> }
 
 const updates: { update_id: number; message: object }[] = []
 const notes: Params[] = []
+const answers: { request_id: string; behavior: string }[] = []
 let instructions: string | undefined
 let server: ReturnType<typeof Bun.spawn> | undefined
 
@@ -86,8 +87,12 @@ function message(changes: object = {}) {
   }
 }
 
-async function deliver(msg: { message_id: number }): Promise<Params> {
+function send(msg: { message_id: number }): void {
   updates.push({ update_id: updates.length + 1, message: msg })
+}
+
+async function deliver(msg: { message_id: number }): Promise<Params> {
+  send(msg)
   const found = () => notes.find(n => n.meta.message_id === String(msg.message_id))
   await waitFor(() => found() !== undefined, `message ${msg.message_id} to be delivered`)
   return found()!
@@ -125,6 +130,7 @@ beforeAll(async () => {
       for (const line of lines) {
         const msg = JSON.parse(line)
         if (msg.method === 'notifications/claude/channel') notes.push(msg.params)
+        if (msg.method === 'notifications/claude/channel/permission') answers.push(msg.params)
         if (msg.id === 1) instructions = msg.result.instructions
       }
     }
@@ -226,4 +232,30 @@ test('the instructions name both marks', async () => {
   await waitFor(() => instructions !== undefined, 'the initialize answer')
   expect(instructions).toInclude('forwarded="yes"')
   expect(instructions).toInclude('written_by_owner="yes"')
+}, 20000)
+
+test('the owner answers a permission question with a text', async () => {
+  const answer = message({ text: 'yes abcde' })
+  send(answer)
+  await waitFor(() => answers.length > 0, 'the answer to arrive')
+  expect(answers).toEqual([{ request_id: 'abcde', behavior: 'allow' }])
+  await deliver(message()) // the next text is there, so the answer did not come as one
+  expect(notes.some(n => n.meta.message_id === String(answer.message_id))).toBe(false)
+}, 20000)
+
+test('the same text passed on arrives as an ordinary text', async () => {
+  const before = answers.length
+  const got = await deliver(message({
+    text: 'yes abcde',
+    forward_origin: { type: 'hidden_user', date: 1, sender_user_name: 'S' },
+  }))
+  expect(got.content).toBe('yes abcde')
+  expect(answers.length).toBe(before)
+}, 20000)
+
+test('the same text from another member arrives as an ordinary text', async () => {
+  const before = answers.length
+  const got = await deliver(message({ text: 'yes abcde', chat: GROUP, from: MEMBER }))
+  expect(got.content).toBe('yes abcde')
+  expect(answers.length).toBe(before)
 }, 20000)

@@ -1047,10 +1047,11 @@ async function handleInbound(
 
   // Permission-reply intercept: if this looks like "yes xxxxx" for a
   // pending permission request, emit the structured event instead of
-  // relaying as chat. The sender is already gate()-approved at this point
-  // (non-allowlisted senders were dropped above), so we trust the reply.
+  // relaying as chat. Only the owner's own words answer one, as with the
+  // buttons; from anybody else whom gate() lets through it stays an
+  // ordinary text.
   const permMatch = PERMISSION_REPLY_RE.exec(text)
-  if (permMatch) {
+  if (permMatch && marks(ctx, access).written_by_owner === 'yes') {
     void mcp.notification({
       method: 'notifications/claude/channel/permission',
       params: {

@@ -83,7 +83,9 @@ Every message that gets through carries two marks beside `user` and `user_id`:
 | `written_by_owner` | Somebody in the top-level `allowFrom` wrote it here. | Everything else: a forwarded message, one sent through another bot or in the name of a chat, and one from a group member who is not in that list. |
 
 In a group, `written_by_owner` tells the owner from the other members. A text that quotes another one brings no quote
-along: only the sender's own words arrive. If both attributes are missing, the plugin is an older version.
+along: only the sender's own words arrive. If both attributes are missing, the plugin is an older version. A typed
+answer to a permission question (`yes abcde`) counts only when `written_by_owner` is `yes`; any other arrives as an
+ordinary text.
 
 ## Delivery
 
