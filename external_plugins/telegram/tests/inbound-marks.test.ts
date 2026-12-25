@@ -176,8 +176,23 @@ test.each([
 test('a text sent through another bot, or in the name of a chat, is not the owner\'s own', async () => {
   const viaBot = await deliver(message({ via_bot: { id: 9, is_bot: true, first_name: 'b' } }))
   expect(viaBot.meta).toMatchObject({ forwarded: 'no', written_by_owner: 'no' })
+  const businessBot = await deliver(message({ sender_business_bot: { id: 9, is_bot: true, first_name: 'b' } }))
+  expect(businessBot.meta).toMatchObject({ forwarded: 'no', written_by_owner: 'no' })
   const asChat = await deliver(message({ sender_chat: { id: -1009, type: 'channel', title: 'c' } }))
   expect(asChat.meta).toMatchObject({ forwarded: 'no', written_by_owner: 'no' })
+}, 20000)
+
+test('the name and title of a file without a caption are attributes, not the text', async () => {
+  const file = { file_id: 'f', file_unique_id: 'u' }
+  const doc = await deliver(message({ text: undefined, document: { ...file, file_name: 'a.pdf' } }))
+  expect(doc.content).toBe('(document)')
+  expect(doc.meta.attachment_name).toBe('a.pdf')
+  const audio = await deliver(message({
+    text: undefined,
+    audio: { ...file, duration: 1, file_name: 'b.mp3', title: 'a "song"' },
+  }))
+  expect(audio.content).toBe('(audio)')
+  expect(audio.meta).toMatchObject({ attachment_name: 'b.mp3', attachment_title: 'a _song_' })
 }, 20000)
 
 test('in a group whose list is empty the marks tell the owner from the others', async () => {
