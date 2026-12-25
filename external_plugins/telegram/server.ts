@@ -54,6 +54,8 @@ if (!TOKEN) {
 }
 const INBOX_DIR = join(STATE_DIR, 'inbox')
 const PID_FILE = join(STATE_DIR, 'bot.pid')
+// There while this process has given up the slot and waits for the token: its pid and since when.
+const DORMANT_FILE = join(STATE_DIR, 'bot.dormant')
 
 // Telegram allows exactly one getUpdates consumer per token. If a previous
 // session crashed (SIGKILL, terminal closed) its server.ts grandchild can
@@ -65,14 +67,10 @@ mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 })
 // appended to $STATE_DIR/poller-audit.log — ts, pid/ppid, parent argv (who
 // launched this poller: the attribution trail), decision (claimed |
 // reaped pid=N | deferred pid=N | ignored pid=N, the last for a recycled
-// pid). Size-guarded here at boot (keep the tail once the file outgrows
-// 256 KB) so it needs no external rotation.
+// pid; dormant since=T | waiting pid=N | awake since=T probes=N for a
+// poller that gave up the slot). Size-guarded before every line (keep the
+// tail once the file outgrows 256 KB), so it needs no external rotation.
 const AUDIT_FILE = join(STATE_DIR, 'poller-audit.log')
-try {
-  if (statSync(AUDIT_FILE).size > 256 * 1024) {
-    writeFileSync(AUDIT_FILE, readFileSync(AUDIT_FILE, 'utf8').split('\n').slice(-200).join('\n'))
-  }
-} catch {}
 let parentArgvCache: string | undefined
 function parentArgv(): string {
   if (parentArgvCache !== undefined) return parentArgvCache
@@ -86,6 +84,11 @@ function parentArgv(): string {
   return (parentArgvCache = 'unknown')
 }
 function audit(decision: string): void {
+  try {
+    if (statSync(AUDIT_FILE).size > 256 * 1024) {
+      writeFileSync(AUDIT_FILE, readFileSync(AUDIT_FILE, 'utf8').split('\n').slice(-200).join('\n'))
+    }
+  } catch {}
   try {
     appendFileSync(
       AUDIT_FILE,
@@ -102,33 +105,57 @@ function audit(decision: string): void {
 // slot. A dead (ESRCH) or stale holder is reaped/claimed exactly as before
 // — that path keeps crashed-session orphans from pinning the token.
 const STALE_HOLDER_MS = 120_000
-try {
-  const stale = parseInt(readFileSync(PID_FILE, 'utf8'), 10)
-  if (stale > 1 && stale !== process.pid) {
-    process.kill(stale, 0)
+
+// Who holds the slot, other than this process. Null for nobody: no slot file, or a dead holder.
+function slotHolder(): { pid: number; state: 'live' | 'stale' | 'ignored' } | null {
+  try {
+    const pid = parseInt(readFileSync(PID_FILE, 'utf8'), 10)
+    if (!(pid > 1) || pid === process.pid) return null
+    process.kill(pid, 0)
     // PID files race with OS PID recycling — verify the holder is actually a
     // server.ts process before SIGTERM. Otherwise a recycled PID can point at
     // our own bun-run wrapper (kills our stdin → immediate self-shutdown) or
     // an unrelated user process.
     // The same check gates deferring: a recycled PID is not a live holder, and
     // deferring to one would leave the token with no poller at all.
-    const cmd = execFileSync('ps', ['-p', String(stale), '-o', 'args='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
-    if (cmd.includes('server.ts')) {
-      if (Date.now() - statSync(PID_FILE).mtimeMs < STALE_HOLDER_MS) {
-        process.stderr.write(`telegram channel: deferring to live holder pid=${stale}\n`)
-        audit(`deferred pid=${stale}`)
-        process.exit(0)
-      }
-      process.stderr.write(`telegram channel: replacing stale poller pid=${stale}\n`)
-      process.kill(stale, 'SIGTERM')
-      audit(`reaped pid=${stale}`)
-    } else {
-      audit(`ignored pid=${stale}`)
-    }
+    const cmd = execFileSync('ps', ['-p', String(pid), '-o', 'args='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+    if (!cmd.includes('server.ts')) return { pid, state: 'ignored' }
+    return { pid, state: Date.now() - statSync(PID_FILE).mtimeMs < STALE_HOLDER_MS ? 'live' : 'stale' }
+  } catch {
+    return null
   }
-} catch {}
-writeFileSync(PID_FILE, String(process.pid))
-audit('claimed')
+}
+
+// Take the slot, unless a live holder has it. One rule for a boot and for a poller that wakes up again.
+function claimSlot(): boolean {
+  const holder = slotHolder()
+  if (holder?.state === 'live') {
+    process.stderr.write(`telegram channel: deferring to live holder pid=${holder.pid}\n`)
+    audit(`deferred pid=${holder.pid}`)
+    return false
+  }
+  if (holder?.state === 'stale') {
+    process.stderr.write(`telegram channel: replacing stale poller pid=${holder.pid}\n`)
+    try {
+      process.kill(holder.pid, 'SIGTERM')
+      audit(`reaped pid=${holder.pid}`)
+    } catch {}
+  } else if (holder) {
+    audit(`ignored pid=${holder.pid}`)
+  }
+  writeFileSync(PID_FILE, String(process.pid))
+  audit('claimed')
+  return true
+}
+
+// Remove a slot file of this process, never one that has passed to another.
+function release(file: string): void {
+  try {
+    if (parseInt(readFileSync(file, 'utf8'), 10) === process.pid) rmSync(file)
+  } catch {}
+}
+
+if (!claimSlot()) process.exit(0)
 
 // Last-resort safety net — without these the process dies silently on any
 // unhandled promise rejection. With them it logs and keeps serving tools.
@@ -719,9 +746,8 @@ function shutdown(): void {
   if (shuttingDown) return
   shuttingDown = true
   process.stderr.write('telegram channel: shutting down\n')
-  try {
-    if (parseInt(readFileSync(PID_FILE, 'utf8'), 10) === process.pid) rmSync(PID_FILE)
-  } catch {}
+  release(PID_FILE)
+  release(DORMANT_FILE)
   // bot.stop() signals the poll loop to end; the current getUpdates request
   // may take up to its long-poll timeout to return. Force-exit after 2s.
   setTimeout(() => process.exit(0), 2000)
@@ -747,12 +773,15 @@ setInterval(() => {
     // format is load-bearing for older plugin versions and anything else
     // that reads the file). Ownership-checked like the unlink in shutdown():
     // never freshen a slot file that has passed to another poller.
-    try {
-      if (parseInt(readFileSync(PID_FILE, 'utf8'), 10) === process.pid) {
-        const now = new Date()
-        utimesSync(PID_FILE, now, now)
-      }
-    } catch {}
+    // While the poller sleeps, bot.dormant is the file it freshens.
+    for (const file of [PID_FILE, DORMANT_FILE]) {
+      try {
+        if (parseInt(readFileSync(file, 'utf8'), 10) === process.pid) {
+          const now = new Date()
+          utimesSync(file, now, now)
+        }
+      } catch {}
+    }
   }
 }, 5000).unref()
 
@@ -1107,11 +1136,56 @@ bot.catch(err => {
 // So reset on demonstrated health, not on a start event: only a poller that
 // stayed up long enough to have actually served traffic clears its backoff.
 // Below that bar, attempts accumulate and a genuinely stuck poller reaches the
-// exhaustion branch, releases the slot and exits — which is what lets keepalive
-// respawn a live one.
+// exhaustion branch and gives up the slot (sleepUntilFree).
 const STABLE_MS = 30_000
 let attempt = 0
 let startedAt = 0
+// Since when this poller has been without the token, a short wake-up in between included. Empty while it is healthy.
+let asleepSince = ''
+
+// How often a poller that gave up the slot asks whether the token is free again.
+const PROBE_MS = 60_000
+
+// Eight conflicts in a row: somebody else polls with this token. Leave the slot to whoever comes, keep this process
+// for the outbound tools, and ask once a minute. The slot file goes, so nothing takes a sleeping poller for a working
+// one; bot.dormant says since when. Nobody is asked while a live poller of this state dir holds the slot. An answer
+// ends the sleep: the slot is claimed as at a boot. `attempt` and `asleepSince` are not cleared here but by STABLE_MS
+// of health, so a token that is not free after all sends the poller back to sleep at the next conflict, still with the
+// first time.
+async function sleepUntilFree(): Promise<void> {
+  const since = (asleepSince ||= new Date().toISOString())
+  release(PID_FILE)
+  try {
+    writeFileSync(DORMANT_FILE, `${process.pid} ${since}\n`)
+  } catch {}
+  audit(`dormant since=${since}`)
+  let waitingFor = 0
+  let probes = 0
+  for (;;) {
+    await new Promise(r => setTimeout(r, PROBE_MS))
+    if (shuttingDown) return
+    const holder = slotHolder()
+    if (holder?.state === 'live') {
+      if (holder.pid !== waitingFor) audit(`waiting pid=${holder.pid}`)
+      waitingFor = holder.pid
+      continue
+    }
+    waitingFor = 0
+    probes++
+    try {
+      // Without an offset nothing is confirmed: what this returns comes again once polling resumes.
+      await bot.api.getUpdates({ limit: 1, timeout: 0 }, AbortSignal.timeout(PROBE_MS) as never)
+    } catch {
+      continue
+    }
+    if (shuttingDown) return
+    if (!claimSlot()) continue
+    release(DORMANT_FILE)
+    audit(`awake since=${since} probes=${probes}`)
+    process.stderr.write(`telegram channel: the token is free again (probes: ${probes}), polling resumes\n`)
+    return
+  }
+}
 
 void (async () => {
   for (;;) {
@@ -1137,23 +1211,22 @@ void (async () => {
       // bot.stop() mid-setup rejects with grammy's "Aborted delay" — expected, not an error.
       if (err instanceof Error && err.message === 'Aborted delay') return
       // Demonstrated health — not a mere start — clears the backoff.
-      if (startedAt !== 0 && Date.now() - startedAt >= STABLE_MS) attempt = 0
+      if (startedAt !== 0 && Date.now() - startedAt >= STABLE_MS) {
+        attempt = 0
+        asleepSince = ''
+      }
       startedAt = 0
       attempt++
       const is409 = err instanceof GrammyError && err.error_code === 409
       if (is409 && attempt >= 8) {
         process.stderr.write(
           `telegram channel: 409 Conflict persists after ${attempt} attempts — ` +
-          `another poller is holding the bot token (stray 'bun server.ts' process or a second session). Exiting.\n`,
+          `another poller is holding the bot token (stray 'bun server.ts' process or a second session). ` +
+          `Giving up the slot and asking again once a minute.\n`,
         )
-        // Release the slot for real: a bare return leaves this process alive
-        // holding bot.pid — structurally healthy, functionally deaf,
-        // invisible to anything probing pid liveness. shutdown() unlinks the
-        // pid file and exits, so whatever supervises the server (the next
-        // session, an external watchdog) sees a dead poller instead of a
-        // live deaf one.
-        shutdown()
-        return
+        await sleepUntilFree()
+        if (shuttingDown) return
+        continue
       }
       const delay = Math.min(1000 * attempt, 15000)
       const detail = is409

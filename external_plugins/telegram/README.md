@@ -105,5 +105,7 @@ Telegram allows exactly one `getUpdates` consumer per token — only one
 poller can be live per bot. If the bot goes silent (especially after a
 second Claude Code session started, or with 409 Conflict in the logs),
 check `poller-audit.log` in the state dir: it records every slot decision
-and which process made it. [POLLER-SLOT.md](POLLER-SLOT.md) documents how
-the slot is managed.
+and which process made it. A `bot.dormant` file there means that the
+poller gave up the slot after a conflict and asks for it again once a
+minute. [POLLER-SLOT.md](POLLER-SLOT.md) documents how the slot is
+managed.

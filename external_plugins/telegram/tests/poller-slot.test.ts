@@ -4,11 +4,11 @@
  * POLLER-SLOT.md.
  *
  * Every poller is pointed at a LOCAL stub Bot API via TELEGRAM_API_ROOT
- * (a healthy stub for the slot-mechanics tests, an always-409 stub for
- * the exhaustion test) — the suite never touches Telegram and needs no
- * real token. Pollers run the real server.ts the way Claude Code does:
- * a bun process with stdin held open (closing stdin = the MCP client
- * disconnect path).
+ * (a healthy stub for the slot-mechanics tests, and for the exhaustion
+ * tests a 409 stub that can be switched to healthy) — the suite never
+ * touches Telegram and needs no real token. Pollers run the real server.ts
+ * the way Claude Code does: a bun process with stdin held open (closing
+ * stdin = the MCP client disconnect path).
  *
  * The scenarios run in file order and share one state dir on purpose —
  * the slot lifecycle under test IS sequential (claim → hijack attempt →
@@ -23,6 +23,7 @@ import { join } from 'path'
 const PLUGIN_DIR = join(import.meta.dir, '..')
 const STATE_DIR = mkdtempSync(join(tmpdir(), 'tg-poller-slot-'))
 const PID_FILE = join(STATE_DIR, 'bot.pid')
+const DORMANT_FILE = join(STATE_DIR, 'bot.dormant')
 const AUDIT_FILE = join(STATE_DIR, 'poller-audit.log')
 const FAKE_TOKEN = '8888888:AAAAAAAAAAAAAAAAAAAA'
 
@@ -55,30 +56,33 @@ function botApiJson(body: unknown, status = 200): Response {
 // Healthy: getMe answers a fake bot, getUpdates long-polls briefly and stays
 // empty, everything else succeeds generically. A poller against this stub is
 // a genuinely working poller (poll loop running -> heartbeat active).
-const healthyStub = Bun.serve({
-  port: 0,
-  async fetch(req) {
-    const method = new URL(req.url).pathname.split('/').pop() ?? ''
-    if (method === 'getMe') {
-      return botApiJson({
-        ok: true,
-        result: { id: 8888888, is_bot: true, first_name: 'stub', username: 'slot_test_bot' },
-      })
-    }
-    if (method === 'getUpdates') {
-      await Bun.sleep(1000)
-      return botApiJson({ ok: true, result: [] })
-    }
-    return botApiJson({ ok: true, result: true })
-  },
-})
+async function healthyAnswer(req: Request): Promise<Response> {
+  const method = new URL(req.url).pathname.split('/').pop() ?? ''
+  if (method === 'getMe') {
+    return botApiJson({
+      ok: true,
+      result: { id: 8888888, is_bot: true, first_name: 'stub', username: 'slot_test_bot' },
+    })
+  }
+  if (method === 'getUpdates') {
+    await Bun.sleep(1000)
+    return botApiJson({ ok: true, result: [] })
+  }
+  return botApiJson({ ok: true, result: true })
+}
+const healthyStub = Bun.serve({ port: 0, fetch: healthyAnswer })
 
 // Conflict: every call answers 409, so bot.init() itself throws and attempts
 // accumulate without onStart ever resetting the counter — the exhaustion
 // branch trips deterministically in ~30s (upstream backoff: 1+2+..+7s).
+// Setting conflictOver ends the conflict: it then answers as healthyStub does.
+let conflictOver = false
+let conflictProbes = 0 // every getUpdates this stub gets
 const conflictStub = Bun.serve({
   port: 0,
-  fetch() {
+  fetch(req) {
+    if (new URL(req.url).pathname.endsWith('/getUpdates')) conflictProbes++
+    if (conflictOver) return healthyAnswer(req)
     return botApiJson(
       { ok: false, error_code: 409, description: 'Conflict: terminated by other getUpdates request' },
       409,
@@ -187,6 +191,14 @@ function pidFile(): string | null {
   }
 }
 
+function dormantFile(): string | null {
+  try {
+    return readFileSync(DORMANT_FILE, 'utf8')
+  } catch {
+    return null
+  }
+}
+
 function alive(pid: number): boolean {
   try {
     process.kill(pid, 0)
@@ -288,7 +300,7 @@ test('the holder heartbeats bot.pid mtime while the poll loop runs', async () =>
   expect(pidFile()).toBe(String(D.pid)) // content untouched: bare pid, no rewrite
 }, 20000)
 
-test('persistent 409 exhaustion EXITS and RELEASES the slot (no deaf zombie)', async () => {
+test('persistent 409 exhaustion RELEASES the slot, sleeps, and polls again when the token is free', async () => {
   D.end()
   await D.proc.exited
   await waitFor(() => pidFile() === null, 'D to release the slot')
@@ -300,10 +312,69 @@ test('persistent 409 exhaustion EXITS and RELEASES the slot (no deaf zombie)', a
     'E to exhaust its 409 retries',
     50000,
   )
+  await waitFor(() => pidFile() === null, 'E to release the slot', 5000)
+  const asleep = new RegExp(`^${E.pid} (\\d{4}-\\d{2}-\\d{2}T[\\d:.]+Z)\\n$`)
+  await waitFor(() => asleep.test(dormantFile() ?? ''), 'E to write bot.dormant', 5000)
+  const since = asleep.exec(dormantFile()!)![1]
+  await waitFor(
+    () => new RegExp(`pid=${E.pid} .* decision=dormant since=${since}`).test(readFileSync(AUDIT_FILE, 'utf8')),
+    'E to audit that it sleeps',
+    5000,
+  )
+  expect(alive(E.pid)).toBe(true)
+  expect(E.stderr()).not.toInclude('shutting down')
+  const m1 = statSync(DORMANT_FILE).mtimeMs
+  await waitFor(() => statSync(DORMANT_FILE).mtimeMs > m1, 'bot.dormant mtime to advance', 8000)
+
+  // An audit file that outgrew its size while E lives is cut at E's next line, not only at the next boot.
+  const old = `2026-01-01T00:00:00.000Z pid=1 ppid=1 parent="${'x'.repeat(1000)}" decision=claimed\n`
+  writeFileSync(AUDIT_FILE, old.repeat(300) + readFileSync(AUDIT_FILE, 'utf8'))
+
+  conflictOver = true
+  await waitFor(() => pidFile() === String(E.pid), 'E to take the slot again', 65000)
+  // The awake line is written last, after bot.dormant is removed.
+  await waitFor(
+    () => readFileSync(AUDIT_FILE, 'utf8').includes(`decision=awake since=${since} probes=1\n`),
+    'E to audit that it is awake',
+    5000,
+  )
+  expect(statSync(AUDIT_FILE).size).toBeLessThan(256 * 1024)
+  expect(dormantFile()).toBe(null)
+  await waitFor(() => E.stderr().includes('polling as @slot_test_bot'), 'E to poll again')
+
+  // The conflict comes back within 30 s: asleep at once, not after another eight, and still since the first time.
+  conflictOver = false
+  await waitFor(() => asleep.exec(dormantFile() ?? '')?.[1] === since, 'E to fall asleep again', 5000)
+  expect(pidFile()).toBe(null)
+
+  E.end()
   await E.proc.exited
   await waitFor(() => pidFile() === null, 'E to release the slot on exit', 5000)
-  expect(E.stderr()).toInclude('shutting down')
-}, 60000)
+  expect(dormantFile()).toBe(null)
+}, 120000)
+
+test('a sleeping poller asks nobody while a live poller holds the slot, ' +
+  'and leaves nothing behind when its session ends', async () => {
+  const J = spawnPoller(conflictRoot)
+  await waitFor(() => dormantFile()?.startsWith(`${J.pid} `) === true, 'J to fall asleep', 50000)
+  const probesAsleep = conflictProbes
+
+  const K = spawnPoller(healthyRoot)
+  await waitFor(() => pidFile() === String(K.pid), 'K to claim the free slot')
+  await Bun.sleep(65000) // past J's one-minute question: there is nothing to wait for when nothing is sent
+  expect(conflictProbes).toBe(probesAsleep)
+  expect(readFileSync(AUDIT_FILE, 'utf8')).toMatch(new RegExp(`pid=${J.pid} .* decision=waiting pid=${K.pid}`))
+  expect(pidFile()).toBe(String(K.pid))
+
+  J.end()
+  expect(await J.proc.exited).toBe(0)
+  expect(dormantFile()).toBe(null)
+  expect(pidFile()).toBe(String(K.pid))
+
+  K.end()
+  await K.proc.exited
+  await waitFor(() => pidFile() === null, 'K to release the slot')
+}, 140000)
 
 // --- recycled PIDs: bot.pid names a live process that is not a poller --------
 //
@@ -347,12 +418,12 @@ test('a recycled PID at a FRESH bot.pid is not deferred to, and the newcomer cla
 
 test('the audit trail tells the whole story in a parseable format', () => {
   const lines = readFileSync(AUDIT_FILE, 'utf8').trim().split('\n')
-  // A claimed, B deferred, C claimed, D reaped + claimed, E claimed,
-  // H and I each ignored + claimed.
+  // A claimed, B deferred, C claimed, D reaped + claimed, E claimed and then asleep, awake, asleep,
+  // J claimed + asleep + waiting, K claimed, H and I each ignored + claimed.
   expect(lines.length).toBeGreaterThanOrEqual(10)
   for (const line of lines) {
     expect(line).toMatch(
-      /^\d{4}-\d{2}-\d{2}T[\d:.]+Z pid=\d+ ppid=\d+ parent=".*" decision=(claimed|deferred pid=\d+|reaped pid=\d+|ignored pid=\d+)$/,
+      /^\d{4}-\d{2}-\d{2}T[\d:.]+Z pid=\d+ ppid=\d+ parent=".*" decision=(claimed|deferred pid=\d+|reaped pid=\d+|ignored pid=\d+|dormant since=\d{4}-\d{2}-\d{2}T[\d:.]+Z|waiting pid=\d+|awake since=\d{4}-\d{2}-\d{2}T[\d:.]+Z probes=\d+)$/,
     )
   }
 })
@@ -380,14 +451,17 @@ test('a persistent MID-LIFE 409 (getMe ok, getUpdates 409) exhausts and RELEASES
     'F to exhaust its 409 retries despite onStart firing each iteration',
     50000,
   )
-  await F.proc.exited
-  await waitFor(() => pidFile() === null, 'F to release the slot on exit', 5000)
+  await waitFor(() => pidFile() === null, 'F to release the slot', 5000)
+  await waitFor(() => dormantFile()?.startsWith(`${F.pid} `) === true, 'F to fall asleep', 5000)
+  expect(alive(F.pid)).toBe(true)
 
   // The busy-loop signature: a 0s retry. Backoff must actually back off.
   expect(F.stderr()).not.toInclude('retrying in 0s')
   expect(F.stderr()).toInclude('retrying in 1s')
-  expect(F.stderr()).toInclude('shutting down')
-  expect(alive(F.pid)).toBe(false)
+
+  F.end()
+  await F.proc.exited
+  expect(dormantFile()).toBe(null)
 }, 70000)
 
 test('a TRANSIENT mid-life 409 recovers and keeps polling (no self-eviction)', async () => {
