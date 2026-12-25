@@ -73,6 +73,23 @@ In groups with `requireMention: true`, any of the following triggers the bot:
 /telegram:access set mentionPatterns '["^hey claude\\b", "\\bassistant\\b"]'
 ```
 
+## What the tag says about a text
+
+Every message that gets through carries two marks beside `user` and `user_id`:
+
+| Attribute | `yes` | `no` |
+| --- | --- | --- |
+| `forwarded` | The sender passed the message on. Somebody else may have written it. | The sender sent it as their own. |
+| `written_by_owner` | Somebody in the top-level `allowFrom` sent it as their own. | Everything else: a forwarded message, one sent through another bot or in the name of a chat, and one from a group member who is not in that list. |
+
+In a group, `written_by_owner` tells the owner from the other members. A reply that quotes another message brings no
+quote along. If both attributes are missing, the plugin is an older version. A typed answer to a permission question
+(`yes abcde`) counts only when `written_by_owner` is `yes` and a question with that code is open; any other arrives as
+an ordinary text.
+
+The marks are about the text. A file without a caption arrives as `(document)`, `(audio)` and so on; its name stands in
+`attachment_name`, the title of an audio file in `attachment_title`.
+
 ## Delivery
 
 Configure outbound behavior with `/telegram:access set <key> <value>`.

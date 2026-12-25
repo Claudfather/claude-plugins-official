@@ -64,11 +64,9 @@ alive", not "process alive" — which is exactly what makes a deaf holder
 reapable. Staleness threshold: 120s = 24x the cadence, so a loaded host
 never mistakes a live-but-slow holder for a stale one.
 
-**3. 409 exhaustion releases the slot.** The persistent-Conflict branch now
-calls `shutdown()` instead of `return`: the process exits, `bot.pid` is
-unlinked, and the log line finally tells the truth. Whatever supervises the
-server — the next session, an external watchdog — sees a dead poller instead
-of a live deaf one, and can act.
+**3. 409 exhaustion releases the slot.** After 8 conflicts in a row the
+poller unlinks `bot.pid` and stops polling, but the process stays: the
+outbound tools need no slot. See "Asleep, not gone" below.
 
 **4. Audit trail.** Every boot appends one line per slot decision to
 `$STATE_DIR/poller-audit.log`:
@@ -80,12 +78,14 @@ of a live deaf one, and can act.
 ```
 
 A fourth decision, `ignored pid=<N>`, records a recycled PID (see below).
+Three more tell the story of a poller that gave up the slot:
+`dormant since=<T>`, `waiting pid=<N>` and `awake since=<T> probes=<N>`.
 
 `parent` is the launching process's argv (`/proc/<ppid>/cmdline`, `ps`
 fallback off-Linux, best-effort). The first hijack *attempt* after deployment
 names the offending process definitively — "what keeps launching second
-pollers" stops being a guessing game. The file is size-guarded at boot
-(tail-truncated past 256 KB), so it needs no external rotation.
+pollers" stops being a guessing game. The file is size-guarded before every
+line (tail-truncated past 256 KB), so it needs no external rotation.
 
 Supporting change: `TELEGRAM_API_ROOT` overrides grammy's `apiRoot` — it
 makes the plugin usable against self-hosted Bot API servers and gives the
@@ -120,11 +120,42 @@ from a transient conflict still gets its counter cleared and is not evicted for
 unrelated blips accumulated over a long life.
 
 **Why the original test suite missed it:** `conflictStub` answers 409 to *every*
-call including `getMe`, so `onStart` never fires and attempts accumulate by
-accident. That covers the **cold** 409 (booting into a held slot); it cannot
-express the **mid-life** one. `midlifeConflictStub` (getMe ok, getUpdates 409)
-and `flakyStub` (transient, then healthy) cover both directions now. Both fail
-against the pre-fix server.
+call including `getMe` until a test ends the conflict, so `onStart` never fires
+and attempts accumulate by accident. That covers the **cold** 409 (booting into
+a held slot); it cannot express the **mid-life** one. `midlifeConflictStub`
+(getMe ok, getUpdates 409) and `flakyStub` (transient, then healthy) cover both
+directions now. Both fail against the pre-fix server.
+
+## Asleep, not gone
+
+The first version of the release exited. Claude Code does not start an MCP server again by itself within a session, so
+a conflict that lasted a minute left the session deaf, and without its reply tool, until somebody restarted it.
+
+Now the poller sleeps instead. It unlinks `bot.pid`, writes `bot.dormant` (`<pid> <since>`), and once a minute sends one
+`getUpdates` that confirms nothing and waits up to 10 s. While that ends in a conflict, or fails for any other reason,
+it sleeps on. An answer ends the sleep: the poller claims the slot by the same rule as at a boot and polls again. The
+question has to wait, because Telegram answers one that does not, whoever else is polling. Three things follow from the
+older rules:
+
+- **A live holder is left alone.** While another fresh `server.ts` of this state dir holds `bot.pid`, no question is
+  sent at all.
+- **`bot.dormant` counts only with a fresh mtime**, as `bot.pid` does. The server itself never reads it: it is there
+  for whoever watches from outside. The heartbeat freshens it every 5 s, and a file left behind by a crash goes stale.
+- **Health alone clears the attempt counter.** A poller that woke up and meets the next conflict within 30 s goes back
+  to sleep at once, not after another eight, and `since` stays the time it first fell asleep.
+
+What it costs: with a second poller that stays, for example on another computer, this happens once a minute for as long
+as both live. The question ends the other poller's request with a conflict. That poller asks again, in this plugin after
+one second, and so ends the question with a conflict: it polls on, and the sleeper sleeps on. Only a message that
+arrives in between, or a poller that takes longer than 10 s to ask again, lets the question be answered. The sleeper
+then wakes until the next conflict, and a message sent in that time can reach either of the two, or both.
+
+Two more things to know:
+
+- **Two sleepers on one state dir share `bot.dormant`.** It names only the one that fell asleep last.
+- **A permission question asked during the sleep is still sent.** Its answer is read only after the poller wakes. With
+  a second poller running, a press on a button can reach that one instead: the question then looks answered in the chat,
+  while this session still waits.
 
 ## Recycled PIDs: only a server.ts can hold the slot
 
@@ -155,7 +186,9 @@ the newcomer claims, as stock's does.
 - **Defer = exit 0 (minimal form).** A richer variant would stay resident and
   serve *outbound-only* tools (sendMessage needs no slot) while skipping
   `bot.start()`. Either satisfies the fix; the minimal form is what is
-  implemented, and the resident form is a compatible future refinement.
+  implemented, and the resident form is a compatible future refinement. A
+  poller that gave up the slot after conflicts does stay resident (see
+  "Asleep, not gone").
 
 ## Compatibility during mixed-version rollout
 
@@ -180,5 +213,6 @@ bun test
 The scenario inventory and harness mechanics live in
 `tests/poller-slot.test.ts`'s header — the executable version of this
 document. The suite runs the real `server.ts` as real processes against
-in-process stub Bot API servers: no network, no real token. The 409 test
-takes ~30s by design — it exercises the retry backoff unmodified.
+in-process stub Bot API servers: no network, no real token. The 409 tests
+run the retry backoff and the one-minute question unmodified, so the suite
+takes a few minutes.
