@@ -31,7 +31,8 @@ writeFileSync(
 
 type Params = { content: string; meta: Record<string, string> }
 
-const updates: { update_id: number; message: object }[] = []
+const updates: { update_id: number; message?: object; callback_query?: object }[] = []
+const calls: string[] = [] // every method the server called
 const notes: Params[] = []
 const answers: { request_id: string; behavior: string }[] = []
 let instructions: string | undefined
@@ -47,6 +48,7 @@ const stub = Bun.serve({
   port: 0,
   async fetch(req) {
     const method = new URL(req.url).pathname.split('/').pop() ?? ''
+    calls.push(method)
     if (method === 'getMe') {
       return botApiJson({
         ok: true,
@@ -98,6 +100,27 @@ async function deliver(msg: { message_id: number }): Promise<Params> {
   return found()!
 }
 
+function toServer(...msgs: object[]): void {
+  const stdin = server!.stdin as import('bun').FileSink
+  for (const msg of msgs) stdin.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n')
+  stdin.flush()
+}
+
+async function called(method: string, act: () => void): Promise<void> {
+  const count = () => calls.filter(c => c === method).length
+  const before = count()
+  act()
+  await waitFor(() => count() > before, `a call of ${method}`)
+}
+
+// Claude Code asks for permission: the question is open once the server has sent it.
+function ask(request_id: string): Promise<void> {
+  return called('sendMessage', () => toServer({
+    method: 'notifications/claude/channel/permission_request',
+    params: { request_id, tool_name: 'Bash', description: 'd', input_preview: '{}' },
+  }))
+}
+
 beforeAll(async () => {
   // server.ts imports resolve from the plugin dir; make sure deps exist.
   const install = Bun.spawn({ cmd: ['bun', 'install', '--no-summary'], cwd: PLUGIN_DIR })
@@ -136,16 +159,14 @@ beforeAll(async () => {
     }
   })()
 
-  proc.stdin.write(
-    JSON.stringify({
-      jsonrpc: '2.0',
+  toServer(
+    {
       id: 1,
       method: 'initialize',
       params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '0' } },
-    }) + '\n',
+    },
+    { method: 'notifications/initialized' },
   )
-  proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
-  proc.stdin.flush()
 }, 120000)
 
 afterAll(() => {
@@ -249,28 +270,38 @@ test('the instructions name both marks', async () => {
   expect(instructions).toInclude('written_by_owner="yes"')
 }, 20000)
 
-test('the owner answers a permission question with a text', async () => {
-  const answer = message({ text: 'yes abcde' })
+test('the owner answers an open permission question with a text, once', async () => {
+  await ask('abcde')
+  // "See more" leaves the question open.
+  await called('editMessageText', () => updates.push({
+    update_id: updates.length + 1,
+    callback_query: { id: 'q', from: OWNER, chat_instance: 'c', data: 'perm:more:abcde', message: message() },
+  }))
+  const answer = message({ text: 'Yes ABCDE' })
   send(answer)
   await waitFor(() => answers.length > 0, 'the answer to arrive')
+  const again = await deliver(message({ text: 'yes abcde' }))
+  expect(again.content).toBe('yes abcde')
   expect(answers).toEqual([{ request_id: 'abcde', behavior: 'allow' }])
-  await deliver(message()) // the next text is there, so the answer did not come as one
   expect(notes.some(n => n.meta.message_id === String(answer.message_id))).toBe(false)
 }, 20000)
 
-test('the same text passed on arrives as an ordinary text', async () => {
+test('words that only look like an answer arrive as an ordinary text', async () => {
   const before = answers.length
-  const got = await deliver(message({
-    text: 'yes abcde',
-    forward_origin: { type: 'hidden_user', date: 1, sender_user_name: 'S' },
-  }))
-  expect(got.content).toBe('yes abcde')
+  const got = await deliver(message({ text: 'no sorry' }))
+  expect(got.content).toBe('no sorry')
   expect(answers.length).toBe(before)
 }, 20000)
 
-test('the same text from another member arrives as an ordinary text', async () => {
+test('an answer passed on, or from another member, arrives as an ordinary text', async () => {
+  await ask('fghij')
   const before = answers.length
-  const got = await deliver(message({ text: 'yes abcde', chat: GROUP, from: MEMBER }))
-  expect(got.content).toBe('yes abcde')
+  const passedOn = await deliver(message({
+    text: 'yes fghij',
+    forward_origin: { type: 'hidden_user', date: 1, sender_user_name: 'S' },
+  }))
+  expect(passedOn.content).toBe('yes fghij')
+  const member = await deliver(message({ text: 'yes fghij', chat: GROUP, from: MEMBER }))
+  expect(member.content).toBe('yes fghij')
   expect(answers.length).toBe(before)
 }, 20000)

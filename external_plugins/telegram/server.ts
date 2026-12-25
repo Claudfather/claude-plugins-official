@@ -500,7 +500,8 @@ const mcp = new Server(
   },
 )
 
-// Stores full permission details for "See more" expansion keyed by request_id.
+// The open permission questions by request_id, with the details for "See more". An answer from the chat takes its
+// question out; one answered at the computer stays, nobody tells the server.
 const pendingPermissions = new Map<string, { tool_name: string; description: string; input_preview: string }>()
 
 // Receive permission_request from CC → format → send to all allowlisted DMs.
@@ -1050,18 +1051,20 @@ async function handleInbound(
 
   // Permission-reply intercept: if this looks like "yes xxxxx" for a
   // pending permission request, emit the structured event instead of
-  // relaying as chat. Only the owner's own words answer one, as with the
-  // buttons; from anybody else whom gate() lets through it stays an
-  // ordinary text.
+  // relaying as chat. Only what an owner sent as their own answers one;
+  // from anybody else whom gate() lets through it stays an ordinary text,
+  // and so does "no sorry" when no question has that code.
   const permMatch = PERMISSION_REPLY_RE.exec(text)
-  if (permMatch && marks(ctx, access).written_by_owner === 'yes') {
+  const request_id = permMatch?.[2]!.toLowerCase() ?? ''
+  if (permMatch && pendingPermissions.has(request_id) && marks(ctx, access).written_by_owner === 'yes') {
     void mcp.notification({
       method: 'notifications/claude/channel/permission',
       params: {
-        request_id: permMatch[2]!.toLowerCase(),
+        request_id,
         behavior: permMatch[1]!.toLowerCase().startsWith('y') ? 'allow' : 'deny',
       },
     })
+    pendingPermissions.delete(request_id)
     if (msgId != null) {
       const emoji = permMatch[1]!.toLowerCase().startsWith('y') ? '✅' : '❌'
       void bot.api.setMessageReaction(chat_id, msgId, [

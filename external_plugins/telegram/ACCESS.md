@@ -84,7 +84,8 @@ Every message that gets through carries two marks beside `user` and `user_id`:
 
 In a group, `written_by_owner` tells the owner from the other members. A reply that quotes another message brings no
 quote along. If both attributes are missing, the plugin is an older version. A typed answer to a permission question
-(`yes abcde`) counts only when `written_by_owner` is `yes`; any other arrives as an ordinary text.
+(`yes abcde`) counts only when `written_by_owner` is `yes` and a question with that code is open; any other arrives as
+an ordinary text.
 
 The marks are about the text. A file without a caption arrives as `(document)`, `(audio)` and so on; its name stands in
 `attachment_name`, the title of an audio file in `attachment_title`.
